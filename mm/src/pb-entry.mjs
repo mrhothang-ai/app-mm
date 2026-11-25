@@ -9,7 +9,8 @@ import { syncPoRows, updateProduction, syncMesPlan, settleLoads } from '../../ki
 import * as planning from '../../kitting-app/lib/planning.mjs';
 import { erpLineRoutes, syncErpLines } from '../../kitting-app/lib/erp-line.mjs';
 import { erpStockRoutes, syncErpStock, syncErpBom } from '../../kitting-app/lib/erp-stock.mjs';
-import { erpRequestRoutes, pullErpRequests, applyErpRequests, knownRequests, queueReports, pendingReports, reportBody, markReport, erpMessage } from '../../kitting-app/lib/erp-request.mjs';
+import { erpRequestRoutes, pullErpRequests, applyErpRequests, knownRequests, queueReports, pendingReports, reportBody, reportMethod, markReport, erpMessage } from '../../kitting-app/lib/erp-request.mjs';
+import { pullErpPos, applyErpPos, knownErpPos } from '../../kitting-app/lib/erp-po.mjs';
 import { erpCfg } from '../../kitting-app/lib/erp-line.mjs';
 import { bomChangeRoutes, applyDueChanges } from '../../kitting-app/lib/bom-change.mjs';
 import { checkPassword } from '../../kitting-app/lib/password.mjs';
@@ -165,7 +166,19 @@ function cronErpRequests() {
   if (res.err) console.error(`[mm] ERP request apply: ${res.err.message || res.err}`);
   return res.result;
 }
-// Lịch 2 phút: phần Kho soạn thêm trên MM → hàng chờ → gửi ERP `report_kitting` (mỗi dòng 1 lần gọi, ngoài transaction).
+// PO / Code KHSX từ ERP (erp-po.mjs, 2026-11-25): gọi `list_pos` NGOÀI transaction, ghi trong transaction. Bật cùng `req_sync`.
+function cronErpPos() {
+  const src = { username: 'ERP', source: 'ERP tự động 15 phút' };
+  const prep = inTx(tx => { const db = makeDb(tx); return { cfg: erpCfg(db), known: knownErpPos(db) }; }).result;
+  if (!prep || !prep.cfg.reqSync || !(prep.cfg.url && prep.cfg.key && prep.cfg.secret)) return { ok: true, skipped: 'Chưa bật đồng bộ phiếu ERP' };
+  const got = pullErpPos(erpPost, prep.cfg, prep.known);
+  if (got.error) { console.error(`[mm] ERP PO sync: ${got.error}`); inTx(tx => makeDb(tx).prepare('INSERT INTO import_log(kind, source, summary, created_by) VALUES (?,?,?,?)').run('ERP_PO', src.source, JSON.stringify({ ok: false, error: got.error }), 'ERP')); return { ok: false, error: got.error }; }
+  const res = inTx(tx => { const r = applyErpPos(makeDb(tx), got.data, src); if (r.changed) bumpEvents(tx, 'po/erp'); return r; });
+  if (res.err) console.error(`[mm] ERP PO apply: ${res.err.message || res.err}`);
+  return res.result;
+}
+// Lịch 2 phút: phần Kho soạn thêm trên MM → hàng chờ → gửi ERP (mỗi dòng 1 lần gọi, ngoài transaction): phiếu ERP →
+// `report_kitting`; Kit MM gom từ PO ERP → `report_kit` / Line nhận → `report_receipt` (`reportMethod`).
 export function cronErpPush() {
   const cfg = inTx(tx => erpCfg(makeDb(tx))).result;
   if (!cfg || !cfg.reqSync || !(cfg.url && cfg.key && cfg.secret)) return { skipped: true };
@@ -175,7 +188,7 @@ export function cronErpPush() {
   const post = erpPost(cfg);
   let ok = 0, bad = 0;
   for (const rep of list) {
-    const r = post(`/api/method/ilsungtech_erp.api.mm_sync.report_kitting`, reportBody(rep));
+    const r = post(`/api/method/${reportMethod(rep)}`, reportBody(rep));
     const msg = r.status >= 200 && r.status < 300 ? '' : erpMessage(r.json, r.status);
     const m = inTx(tx => markReport(makeDb(tx), rep.id, { status: r.status, json: r.json, message: msg }));
     if (m.result) ok++; else bad++;
@@ -196,7 +209,8 @@ export function cronErpLines() {
   const bm = inTx(tx => { const r = syncErpBom(makeDb(tx), erpHttp, src); if (r.ok && r.applied) bumpEvents(tx, 'bom/erp'); return r; });
   if (bm.err) console.error(`[mm] ERP BOM sync: ${bm.err.message || bm.err}`);
   const rq = cronErpRequests();
-  return { lines: result, stock: st.result, bom: bm.result, requests: rq };
+  const ps = cronErpPos();
+  return { lines: result, stock: st.result, bom: bm.result, requests: rq, pos: ps };
 }
 // req: { method, path ('/api/...'), query: {get(k)}, body, user }
 export function handle(app, req) {

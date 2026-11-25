@@ -176,6 +176,18 @@ var isCancelled = (p) => {
   return /^cancel/i.test(String((_b = (_a = p == null ? void 0 : p.plan_status) != null ? _a : p == null ? void 0 : p.planStatus) != null ? _b : "").trim());
 };
 var notCancelledSql = (a = "") => `lower(trim(coalesce(${a}plan_status, ''))) NOT LIKE 'cancel%'`;
+function ensurePoSchema(db) {
+  db.exec(`
+  CREATE TABLE IF NOT EXISTS po_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, po_key TEXT NOT NULL, import_id INTEGER, kind TEXT NOT NULL, changes TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS po_history_key ON po_history(po_key, id);
+  `);
+  const cols = db.prepare("SELECT name FROM pragma_table_info('po')").all().map((c) => c.name);
+  for (const [c, def] of PO_EXTRA_COLS) if (!cols.includes(c)) db.exec(`ALTER TABLE po ADD COLUMN ${c} ${def}`);
+}
+var PO_EXTRA_COLS = [["po_type", "TEXT NOT NULL DEFAULT 'SAP'"], ["fixed_line", "TEXT"], ["ref_doc", "TEXT"], ["note", "TEXT"], ["created_by", "TEXT"], ["mes_synced_at", "TEXT"], ["int_status", "TEXT"]];
 var TRACK = { model_code: "modelCode", plan_date: "planDate", plan_qty: "planQty", production_qty: "productionQty", remain_qty: "remainQty", plan_status: "planStatus", plan_start: "planStart" };
 function syncPoRows(db, rows, { source, username, fullSnapshot = false }) {
   if (!Array.isArray(rows) || !rows.length) throw fail("Ngu\u1ED3n kh\xF4ng c\xF3 PO.");
@@ -188,7 +200,7 @@ function syncPoRows(db, rows, { source, username, fullSnapshot = false }) {
   return tx(db, () => {
     const existing = new Map(db.prepare("SELECT * FROM po").all().map((r) => [r.po_key, r]));
     const importId = Number(db.prepare("INSERT INTO import_log(kind, source, summary, created_by) VALUES (?,?,?,?)").run("PO", source || "", "{}", username || "").lastInsertRowid);
-    const hist = db.prepare("INSERT INTO po_history(po_key, import_id, kind, changes) VALUES (?,?,?,?)");
+    const hist2 = db.prepare("INSERT INTO po_history(po_key, import_id, kind, changes) VALUES (?,?,?,?)");
     const ins = db.prepare(`INSERT INTO po (po_key, po_no, plan_date, master_line, basic_model, model_code, plan_qty, production_qty,
         remain_qty, plan_status, plan_start, plan_end, span_time, po_change, pending_type, in_source, synced_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,datetime('now'))`);
@@ -219,7 +231,7 @@ function syncPoRows(db, rows, { source, username, fullSnapshot = false }) {
           r.pendingType || ""
         );
         inserted++;
-        hist.run(k, importId, isCancelled(now2) ? "cancel" : "new", JSON.stringify({ plan_qty: [null, planQty], remain_qty: [null, now2.remain_qty], plan_status: [null, now2.plan_status] }));
+        hist2.run(k, importId, isCancelled(now2) ? "cancel" : "new", JSON.stringify({ plan_qty: [null, planQty], remain_qty: [null, now2.remain_qty], plan_status: [null, now2.plan_status] }));
         if (isCancelled(now2)) cancelled.push(String(r.po));
         continue;
       }
@@ -256,7 +268,7 @@ function syncPoRows(db, rows, { source, username, fullSnapshot = false }) {
       changed++;
       const nowCancel = isCancelled(now) && !isCancelled(old);
       if (nowCancel) cancelled.push(String(r.po));
-      hist.run(k, importId, nowCancel ? "cancel" : !old.in_source ? "back" : "change", JSON.stringify(diff));
+      hist2.run(k, importId, nowCancel ? "cancel" : !old.in_source ? "back" : "change", JSON.stringify(diff));
     }
     let missing = 0;
     if (fullSnapshot) {
@@ -264,7 +276,7 @@ function syncPoRows(db, rows, { source, username, fullSnapshot = false }) {
       for (const [k, old] of existing) if (!seen.has(k)) {
         mark.run(k);
         missing++;
-        if (old.in_source) hist.run(k, importId, "gone", JSON.stringify({ in_source: [1, 0] }));
+        if (old.in_source) hist2.run(k, importId, "gone", JSON.stringify({ in_source: [1, 0] }));
       }
     }
     const summary = { total: rows.length, inserted, updated, changed, missing, changedModel, cancelled };
@@ -388,7 +400,7 @@ function updateProduction(db, rows, { source, username }) {
   }
   return tx(db, () => {
     const importId = Number(db.prepare("INSERT INTO import_log(kind, source, summary, created_by) VALUES (?,?,?,?)").run("PROD", source || "", "{}", username || "").lastInsertRowid);
-    const hist = db.prepare("INSERT INTO po_history(po_key, import_id, kind, changes) VALUES (?,?,?,?)");
+    const hist2 = db.prepare("INSERT INTO po_history(po_key, import_id, kind, changes) VALUES (?,?,?,?)");
     const upd = db.prepare("UPDATE po SET production_qty = ?, remain_qty = ?, plan_status = ?, synced_at = datetime('now') WHERE po_key = ?");
     const unknown = [], cancelled = [], decreased = [];
     let updated = 0;
@@ -410,7 +422,7 @@ function updateProduction(db, rows, { source, username }) {
       upd.run(now.production_qty, now.remain_qty, now.plan_status, k);
       const nowCancel = isCancelled(now) && !isCancelled(old);
       if (nowCancel) cancelled.push(String(r.po));
-      hist.run(k, importId, nowCancel ? "cancel" : "prod", JSON.stringify(diff));
+      hist2.run(k, importId, nowCancel ? "cancel" : "prod", JSON.stringify(diff));
       updated++;
     }
     const summary = { total: rows.length, updated, unchanged: rows.length - updated - unknown.length, unknown, cancelled, decreased };
@@ -2146,9 +2158,17 @@ function ensureErpReqSchema(db) {
     status TEXT NOT NULL DEFAULT 'pending', tries INTEGER NOT NULL DEFAULT 0, error TEXT, result TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')), sent_at TEXT);
   CREATE INDEX IF NOT EXISTS erp_report_status ON erp_report(status, id);`);
-  for (const [t4, c] of [["kit_order", "erp_req"], ["po", "erp_req"], ["material_request", "erp_req"], ["material_request", "erp_key"]]) {
+  for (const [t4, c, type] of [
+    ["kit_order", "erp_req"],
+    ["po", "erp_req"],
+    ["material_request", "erp_req"],
+    ["material_request", "erp_key"],
+    ["po", "erp_pos", "INTEGER"],
+    ["erp_report", "method"],
+    ["erp_report", "payload"]
+  ]) {
     try {
-      if (!db.prepare(`PRAGMA table_info(${t4})`).all().some((x) => x.name === c)) db.exec(`ALTER TABLE ${t4} ADD COLUMN ${c} TEXT`);
+      if (!db.prepare(`PRAGMA table_info(${t4})`).all().some((x) => x.name === c)) db.exec(`ALTER TABLE ${t4} ADD COLUMN ${c} ${type || "TEXT"}`);
     } catch (e) {
     }
   }
@@ -2370,13 +2390,27 @@ var knownRequests = (db) => {
   ensureErpReqSchema(db);
   return db.prepare(`SELECT name FROM erp_req WHERE state IN ('open','hold')`).all().map((r) => r.name);
 };
+var KIT_PREFIX = "KIT:";
+function registerErpKits(db) {
+  const kits = db.prepare(`SELECT DISTINCT k.* FROM kit_order k JOIN kit_order_po x ON x.kit_id = k.id JOIN po p ON p.po_key = x.po_key
+    WHERE COALESCE(p.erp_pos, 0) = 1 AND k.erp_req IS NULL AND EXISTS (SELECT 1 FROM kit_item i WHERE i.kit_id = k.id AND i.kitted > 0)`).all();
+  for (const k of kits) {
+    db.prepare(`INSERT INTO erp_req(name, kind, source, line, data, state, kit_id) VALUES (?, 'kit', '', ?, '{}', 'open', ?)
+      ON CONFLICT(name) DO UPDATE SET kit_id = excluded.kit_id`).run(KIT_PREFIX + k.code, k.plan_line || "", k.id);
+  }
+}
+var kitLineOf = (db, kit) => kit.line || kit.plan_line || kitPosOf(db, kit.id).map((p) => p.fixed_line).find(Boolean) || "";
+var receiptsOf = (db, kitId) => {
+  var _a, _b;
+  return (((_a = db.prepare("SELECT COUNT(*) n FROM kit_receipt WHERE kit_id = ? AND status = 'received'").get(kitId)) == null ? void 0 : _a.n) || 0) + (((_b = db.prepare("SELECT COUNT(*) n FROM kit_lot WHERE kit_id = ? AND status = 'received'").get(kitId)) == null ? void 0 : _b.n) || 0);
+};
 function pickedOf(db, req) {
-  const rows = req.kind === "plan" ? req.kit_id ? db.prepare("SELECT material, SUM(kitted) q FROM kit_item WHERE kit_id = ? GROUP BY material").all(req.kit_id) : [] : db.prepare("SELECT material, SUM(issued_qty) q FROM material_request WHERE erp_req = ? AND status = 'issued' GROUP BY material").all(req.name);
+  const rows = req.kind === "plan" || req.kind === "kit" ? req.kit_id ? db.prepare("SELECT material, SUM(kitted) q FROM kit_item WHERE kit_id = ? GROUP BY material").all(req.kit_id) : [] : db.prepare("SELECT material, SUM(issued_qty) q FROM material_request WHERE erp_req = ? AND status = 'issued' GROUP BY material").all(req.name);
   return new Map(rows.map((r) => [r.material, r34(r.q || 0)]));
 }
 function staffOf(db, req) {
   var _a, _b;
-  if (req.kind === "plan" && req.kit_id) {
+  if ((req.kind === "plan" || req.kind === "kit") && req.kit_id) {
     const k = db.prepare("SELECT code FROM kit_order WHERE id = ?").get(req.kit_id);
     return k ? ((_a = db.prepare("SELECT username FROM kit_txn WHERE kit_code = ? AND username <> '' ORDER BY id DESC LIMIT 1").get(k.code)) == null ? void 0 : _a.username) || "" : "";
   }
@@ -2387,7 +2421,15 @@ function queueReports(db) {
   ensureErpReqSchema(db);
   return tx(db, () => {
     let queued = 0;
+    try {
+      registerErpKits(db);
+    } catch (e) {
+    }
     for (const req of db.prepare("SELECT * FROM erp_req WHERE state IN ('open','hold')").all()) {
+      if (req.kind === "kit") {
+        queued += queueKit(db, req);
+        continue;
+      }
       const picked = pickedOf(db, req), sent = new Map(db.prepare("SELECT material, qty FROM erp_sent WHERE erp_req = ?").all(req.name).map((r) => [r.material, r.qty]));
       const rows = [], minus = [];
       for (const m of /* @__PURE__ */ new Set([...picked.keys(), ...sent.keys()])) {
@@ -2406,17 +2448,72 @@ function queueReports(db) {
     return { queued };
   });
 }
+function queueKit(db, req) {
+  var _a;
+  const kit = req.kit_id ? db.prepare("SELECT * FROM kit_order WHERE id = ?").get(req.kit_id) : null;
+  if (!kit) return 0;
+  let queued = 0;
+  const picked = pickedOf(db, req), sent = new Map(db.prepare("SELECT material, qty FROM erp_sent WHERE erp_req = ?").all(req.name).map((r) => [r.material, r.qty]));
+  const rows = [], minus = [];
+  for (const m of /* @__PURE__ */ new Set([...picked.keys(), ...sent.keys()])) {
+    const d = r34((picked.get(m) || 0) - (sent.get(m) || 0));
+    if (d > EPS) rows.push({ item_code: m, qty: d });
+    else if (d < -EPS) minus.push(`${m} \u2212${r34(-d)}`);
+  }
+  const warnMinus = minus.length ? `MM \u0111\xE3 gi\u1EA3m sau khi b\xE1o ERP (thu h\u1ED3i / tr\u1EA3 kho): ${minus.join(", ")} \u2014 Kho x\u1EED l\xFD tr\xEAn ERP.` : null;
+  if ((req.warn || null) !== warnMinus && (!req.warn || req.warn.startsWith("MM \u0111\xE3 gi\u1EA3m"))) db.prepare("UPDATE erp_req SET warn = ? WHERE name = ?").run(warnMinus, req.name);
+  const line = kitLineOf(db, kit), staff = staffOf(db, req);
+  if (rows.length) {
+    const rid = newReportId(kit.code), pos = kitPosOf(db, kit.id).map((p) => p.po_no);
+    db.prepare("INSERT INTO erp_report(report_id, erp_req, rows, staff, method, payload) VALUES (?,?,?,?,?,?)").run(
+      rid,
+      req.name,
+      JSON.stringify(rows),
+      staff,
+      "report_kit",
+      JSON.stringify({ kit: kit.code, report_id: rid, pos, rows, line, staff, note: "App MM" })
+    );
+    const up = db.prepare("INSERT INTO erp_sent(erp_req, material, qty) VALUES (?,?,?) ON CONFLICT(erp_req, material) DO UPDATE SET qty = qty + excluded.qty");
+    for (const r of rows) up.run(req.name, r.item_code, r.qty);
+    queued++;
+  }
+  const open = db.prepare("SELECT COUNT(*) n FROM erp_report WHERE erp_req = ? AND status IN ('pending','error') AND COALESCE(method, '') <> 'report_receipt'").get(req.name).n;
+  let data = {};
+  try {
+    data = JSON.parse(req.data || "{}");
+  } catch (e) {
+    data = {};
+  }
+  const got = receiptsOf(db, kit.id), done = Number(data.receipts || 0);
+  if (got > done && !open && !rows.length && line) {
+    const rid = newReportId(`${kit.code}-NHAN`), signer = ((_a = db.prepare("SELECT signer FROM kit_receipt WHERE kit_id = ?").get(kit.id)) == null ? void 0 : _a.signer) || staff;
+    db.prepare("INSERT INTO erp_report(report_id, erp_req, rows, staff, method, payload) VALUES (?,?,?,?,?,?)").run(
+      rid,
+      req.name,
+      "[]",
+      signer || "",
+      "report_receipt",
+      JSON.stringify({ kit: kit.code, report_id: rid, line, staff: signer || "" })
+    );
+    db.prepare("UPDATE erp_req SET data = ? WHERE name = ?").run(JSON.stringify(__spreadProps(__spreadValues({}, data), { receipts: got })), req.name);
+    queued++;
+  }
+  return queued;
+}
 var pendingReports = (db, limit = 20) => {
   ensureErpReqSchema(db);
   return db.prepare("SELECT * FROM erp_report WHERE status = 'pending' ORDER BY id LIMIT ?").all(limit);
 };
-var reportBody = (rep) => ({ request: rep.erp_req, report_id: rep.report_id, rows: JSON.parse(rep.rows || "[]"), staff: rep.staff || "", note: "App MM" });
+var reportMethod = (rep) => `${ERP_REQ_METHOD}.${rep.method || "report_kitting"}`;
+var reportBody = (rep) => rep.payload ? JSON.parse(rep.payload) : { request: rep.erp_req, report_id: rep.report_id, rows: JSON.parse(rep.rows || "[]"), staff: rep.staff || "", note: "App MM" };
 function markReport(db, id, { status, json, message }) {
   return tx(db, () => {
     var _a;
     const ok = status >= 200 && status < 300 && ((_a = json == null ? void 0 : json.message) == null ? void 0 : _a.ok);
-    if (ok) db.prepare("UPDATE erp_report SET status = 'ok', tries = tries + 1, error = NULL, result = ?, sent_at = datetime('now') WHERE id = ?").run(JSON.stringify(json.message.stock_entries || []), id);
-    else if (!status || status >= 500) db.prepare("UPDATE erp_report SET tries = tries + 1, error = ? WHERE id = ?").run(message || `ERP kh\xF4ng ph\u1EA3n h\u1ED3i (${status || "m\u1EA1ng"})`, id);
+    if (ok) {
+      db.prepare("UPDATE erp_report SET status = 'ok', tries = tries + 1, error = NULL, result = ?, sent_at = datetime('now') WHERE id = ?").run(JSON.stringify(json.message.stock_entries || []), id);
+      if (json.message.request) db.prepare("UPDATE erp_req SET source = ?, stage = COALESCE(?, stage), synced_at = datetime('now') WHERE kind = 'kit' AND name = (SELECT erp_req FROM erp_report WHERE id = ?)").run(json.message.request, json.message.stage || null, id);
+    } else if (!status || status >= 500) db.prepare("UPDATE erp_report SET tries = tries + 1, error = ? WHERE id = ?").run(message || `ERP kh\xF4ng ph\u1EA3n h\u1ED3i (${status || "m\u1EA1ng"})`, id);
     else db.prepare("UPDATE erp_report SET status = 'error', tries = tries + 1, error = ?, sent_at = datetime('now') WHERE id = ?").run(message || `ERP t\u1EEB ch\u1ED1i (${status})`, id);
     return ok;
   });
@@ -3278,10 +3375,10 @@ var PLAN = ["planner", "admin"];
 var ADMIN = ["admin"];
 var trim = (v) => String(v != null ? v : "").trim();
 var MAX_ROWS = 2e4;
-function poLatest(p, hist) {
+function poLatest(p, hist2) {
   const mes = p.mes_synced_at ? p.mes_synced_at.slice(0, 19).replace("T", " ") : "", at = [p.synced_at || "", mes].sort().at(-1);
-  const src = (hist == null ? void 0 : hist.source) || "";
-  const lastSource = mes && (!hist || mes > hist.created_at || src === "API: MES") ? "MES" : /^QR\b|^API: QR/i.test(src) ? "QR" : /^API/i.test(src) ? "API" : src ? "File" : (p.po_type || "SAP") !== "SAP" ? "N\u1ED9i b\u1ED9" : "File";
+  const src = (hist2 == null ? void 0 : hist2.source) || "";
+  const lastSource = mes && (!hist2 || mes > hist2.created_at || src === "API: MES") ? "MES" : /^QR\b|^API: QR/i.test(src) ? "QR" : /^API/i.test(src) ? "API" : src ? "File" : (p.po_type || "SAP") !== "SAP" ? "N\u1ED9i b\u1ED9" : "File";
   return { lastAt: at, lastSource, lastSourceFull: mes && lastSource === "MES" ? "API: MES" : src };
 }
 function cleanPoRows(rows) {
@@ -3490,8 +3587,8 @@ function undo(db, username) {
     const snap = JSON.parse(r.data);
     const cur = snap.pos.length ? db.prepare(`SELECT DISTINCT k.* FROM kit_order k JOIN kit_order_po x ON x.kit_id = k.id WHERE x.po_key IN (${placeholders(snap.pos.length)})`).all(...snap.pos) : [];
     const core = new Set(snap.core || snap.pos);
-    const started = cur.filter((k) => (!pending(k) || k.erp_req) && db.prepare("SELECT po_key FROM kit_order_po WHERE kit_id = ?").all(k.id).some((r2) => core.has(r2.po_key)));
-    if (started.length) throw fail(`Kho \u0111\xE3 b\u1EAFt \u0111\u1EA7u kitting ${started.map((k) => k.code).join(", ")} \u2014 kh\xF4ng ho\xE0n t\xE1c \u0111\u01B0\u1EE3c.`);
+    const started2 = cur.filter((k) => (!pending(k) || k.erp_req) && db.prepare("SELECT po_key FROM kit_order_po WHERE kit_id = ?").all(k.id).some((r2) => core.has(r2.po_key)));
+    if (started2.length) throw fail(`Kho \u0111\xE3 b\u1EAFt \u0111\u1EA7u kitting ${started2.map((k) => k.code).join(", ")} \u2014 kh\xF4ng ho\xE0n t\xE1c \u0111\u01B0\u1EE3c.`);
     for (const k of cur.filter((k2) => pending(k2) && !k2.erp_req)) {
       db.prepare("DELETE FROM kit_item WHERE kit_id = ?").run(k.id);
       db.prepare("DELETE FROM kit_order_po WHERE kit_id = ?").run(k.id);
@@ -4411,7 +4508,7 @@ function setInternalStatus(db, body, user, sign) {
   const s = sign(body.signer, body.pin2, line);
   if (!s.ok) return s;
   return tx(db, () => {
-    const hist = db.prepare("INSERT INTO po_history(po_key, kind, changes) VALUES (?, 'prod', ?)");
+    const hist2 = db.prepare("INSERT INTO po_history(po_key, kind, changes) VALUES (?, 'prod', ?)");
     const upd = db.prepare("UPDATE po SET int_status = ?, production_qty = ?, remain_qty = ?, synced_at = datetime('now') WHERE po_key = ?");
     let n = 0;
     for (const p of rows) {
@@ -4423,7 +4520,7 @@ function setInternalStatus(db, body, user, sign) {
       if (prod !== prod0) diff.production_qty = [prod0, prod];
       if (remain !== Number(p.remain_qty)) diff.remain_qty = [Number(p.remain_qty), remain];
       upd.run(status, prod, remain, p.po_key);
-      hist.run(p.po_key, JSON.stringify(__spreadProps(__spreadValues({}, diff), { _by: `${s.username} (k\xFD) \xB7 ${user}` })));
+      hist2.run(p.po_key, JSON.stringify(__spreadProps(__spreadValues({}, diff), { _by: `${s.username} (k\xFD) \xB7 ${user}` })));
       n++;
     }
     audit(db, user, "po.internal.status", { line, status, pos: rows.map((p) => p.po_no), signer: s.username, changed: n });
@@ -5159,6 +5256,119 @@ function bomRoutes(db) {
   ];
 }
 
+// ../kitting-app/lib/erp-po.mjs
+var TYPES = /* @__PURE__ */ new Set(["SAP", "UNPLAN", "RMA", "ADD"]);
+var lineOf2 = (db, text) => {
+  var _a;
+  const key2 = String(text || "").replace(/\s+/g, "").toLowerCase();
+  return key2 ? ((_a = db.prepare("SELECT name FROM lines WHERE active = 1 AND lower(replace(name, ' ', '')) = ?").get(key2)) == null ? void 0 : _a.name) || "" : "";
+};
+var started = (db, key2) => !!db.prepare(`SELECT 1 FROM kit_order_po x JOIN kit_order k ON k.id = x.kit_id WHERE x.po_key = ?
+  AND (k.vln_status <> 'pending' OR k.hv_status <> 'pending' OR EXISTS (SELECT 1 FROM kit_item i WHERE i.kit_id = k.id AND i.kitted > 0))`).get(key2);
+var hist = (db, key2, kind, changes) => db.prepare("INSERT INTO po_history(po_key, import_id, kind, changes) VALUES (?,?,?,?)").run(key2, null, kind, JSON.stringify(changes));
+var knownErpPos = (db) => {
+  ensureErpReqSchema(db);
+  return db.prepare("SELECT po_no FROM po WHERE COALESCE(erp_pos, 0) = 1").all().map((r) => r.po_no);
+};
+function pullErpPos(makePost, cfg, known) {
+  var _a;
+  const r = makePost(cfg)(`/api/method/${ERP_REQ_METHOD}.list_pos`, { known });
+  if (r.status === 401) return { error: "Next ERP t\u1EEB ch\u1ED1i kh\xF3a API (401) \u2014 ki\u1EC3m tra API key / secret c\u1EE7a t\xE0i kho\u1EA3n bot." };
+  if (r.status === 403) return { error: 'T\xE0i kho\u1EA3n bot ch\u01B0a c\xF3 role "MM Sync" tr\xEAn Next ERP (403) \u2014 nh\u1EDD IT g\xE1n role.' };
+  if (r.status < 200 || r.status >= 300) return { error: r.status ? erpMessage(r.json, r.status) : "Kh\xF4ng k\u1EBFt n\u1ED1i \u0111\u01B0\u1EE3c Next ERP (m\u1EA1ng)." };
+  return { data: ((_a = r.json) == null ? void 0 : _a.message) || {} };
+}
+function applyErpPos(db, data, { username = "ERP", source = "ERP" } = {}) {
+  ensurePoSchema(db);
+  ensureErpReqSchema(db);
+  return tx(db, () => {
+    const s = { ok: true, source, rows: 0, added: 0, updated: 0, cancelled: 0, skipped: 0, warn: [] };
+    for (const r of (data == null ? void 0 : data.pos) || []) {
+      const key2 = normalizePo(r.po), type = TYPES.has(r.poType) ? r.poType : "SAP";
+      if (!key2 || !r.modelCode) continue;
+      s.rows++;
+      if (r.erp_request && !r.mm_kit) {
+        s.skipped++;
+        continue;
+      }
+      const p = db.prepare("SELECT * FROM po WHERE po_key = ?").get(key2);
+      const qty = Number(r.planQty) || 0, made = Number(r.productionQty) || 0;
+      const cancel = /^cancel/i.test(String(r.planStatus || ""));
+      if (!p) {
+        if (cancel) continue;
+        const fixed = type === "SAP" ? null : lineOf2(db, r.fixedLine) || null;
+        db.prepare(`INSERT INTO po(po_key, po_no, plan_date, master_line, basic_model, model_code, plan_qty, production_qty, remain_qty, plan_status,
+            plan_start, plan_end, po_type, fixed_line, ref_doc, note, created_by, in_source, erp_pos)
+          VALUES (?,?,?,'',?,?,?,?,?,'',?,?,?,?,?,?,'ERP',1,1)`).run(
+          key2,
+          r.po,
+          r.planDate || null,
+          r.basicModel || "",
+          r.modelCode,
+          qty,
+          made,
+          Math.max(0, qty - made),
+          r.planStart || "",
+          r.planEnd || "",
+          type,
+          fixed,
+          String(r.unplan_request || "").slice(0, 60) || null,
+          String(r.note || "").slice(0, 200) || null
+        );
+        hist(db, key2, "new", { po_type: [null, type], plan_qty: [null, qty], created_by: [null, "ERP"] });
+        s.added++;
+        continue;
+      }
+      if (!p.erp_pos) db.prepare("UPDATE po SET erp_pos = 1 WHERE po_key = ?").run(key2);
+      if (p.created_by !== "ERP" || p.po_type === "SAP") continue;
+      if (cancel) {
+        if (started(db, key2)) s.warn.push(`${r.po}: ERP \u0111\xE3 h\u1EE7y nh\u01B0ng Kit \u0111\xE3 kitting \u2014 Kho thu h\u1ED3i / tr\u1EA3 kho.`);
+        else if (!/^cancel/i.test(p.plan_status || "")) {
+          db.prepare("UPDATE po SET plan_status = 'Cancel', synced_at = datetime('now') WHERE po_key = ?").run(key2);
+          hist(db, key2, "cancel", { plan_status: [p.plan_status || "", "Cancel"] });
+          s.cancelled++;
+        }
+        continue;
+      }
+      const ch = {};
+      if (made !== p.production_qty) ch.production_qty = [p.production_qty, made];
+      if (!started(db, key2)) {
+        if (qty !== p.plan_qty) ch.plan_qty = [p.plan_qty, qty];
+        if (r.modelCode !== p.model_code) ch.model_code = [p.model_code, r.modelCode];
+        const fixed = lineOf2(db, r.fixedLine) || null;
+        if (fixed && fixed !== p.fixed_line) ch.fixed_line = [p.fixed_line, fixed];
+      }
+      if (!Object.keys(ch).length) continue;
+      const plan = ch.plan_qty ? qty : p.plan_qty;
+      db.prepare(`UPDATE po SET plan_qty = ?, production_qty = ?, remain_qty = ?, model_code = ?, fixed_line = ?, synced_at = datetime('now') WHERE po_key = ?`).run(plan, made, Math.max(0, plan - made), ch.model_code ? r.modelCode : p.model_code, ch.fixed_line ? ch.fixed_line[1] : p.fixed_line, key2);
+      hist(db, key2, ch.production_qty && Object.keys(ch).length === 1 ? "prod" : "change", ch);
+      s.updated++;
+    }
+    for (const g of (data == null ? void 0 : data.gone) || []) {
+      if (!["cancelled", "deleted", "not_transferred"].includes(g.state)) continue;
+      const key2 = normalizePo(g.po), p = db.prepare("SELECT * FROM po WHERE po_key = ?").get(key2);
+      if (!p) continue;
+      if (p.created_by === "ERP" && p.po_type !== "SAP") {
+        if (started(db, key2)) {
+          s.warn.push(`${p.po_no}: ERP \u0111\xE3 g\u1EE1 nh\u01B0ng Kit \u0111\xE3 kitting \u2014 Kho thu h\u1ED3i / tr\u1EA3 kho.`);
+          continue;
+        }
+        if (!/^cancel/i.test(p.plan_status || "")) {
+          db.prepare("UPDATE po SET plan_status = 'Cancel', synced_at = datetime('now') WHERE po_key = ?").run(key2);
+          hist(db, key2, "cancel", { plan_status: [p.plan_status || "", "Cancel"], _by: "ERP" });
+          s.cancelled++;
+        }
+      }
+      db.prepare("UPDATE po SET erp_pos = 0 WHERE po_key = ?").run(key2);
+    }
+    s.changed = !!(s.added || s.updated || s.cancelled);
+    db.prepare("INSERT INTO import_log(kind, source, summary, created_by) VALUES (?,?,?,?)").run("ERP_PO", source, JSON.stringify(s), username);
+    db.prepare("DELETE FROM import_log WHERE kind = 'ERP_PO' AND created_at < datetime('now', '-30 days')").run();
+    cfgSet(db, "po_ok_at", (/* @__PURE__ */ new Date()).toISOString());
+    return s;
+  });
+}
+
 // ../kitting-app/lib/bom-change.mjs
 var CHANGE_REASONS = { ECN: "Thay \u0111\u1ED5i k\u1EF9 thu\u1EADt (ECN)", VENDOR: "Thay nh\xE0 cung c\u1EA5p", EOL: "H\u1EBFt h\xE0ng / ng\u1EEBng m\xE3 c\u0169", QUALITY: "Ch\u1EA5t l\u01B0\u1EE3ng", OTHER: "Kh\xE1c" };
 var r38 = (n) => Math.round(Number(n) * 1e3) / 1e3;
@@ -5819,6 +6029,27 @@ function cronErpRequests() {
   if (res.err) console.error(`[mm] ERP request apply: ${res.err.message || res.err}`);
   return res.result;
 }
+function cronErpPos() {
+  const src = { username: "ERP", source: "ERP t\u1EF1 \u0111\u1ED9ng 15 ph\xFAt" };
+  const prep = inTx((tx2) => {
+    const db = makeDb(tx2);
+    return { cfg: erpCfg(db), known: knownErpPos(db) };
+  }).result;
+  if (!prep || !prep.cfg.reqSync || !(prep.cfg.url && prep.cfg.key && prep.cfg.secret)) return { ok: true, skipped: "Ch\u01B0a b\u1EADt \u0111\u1ED3ng b\u1ED9 phi\u1EBFu ERP" };
+  const got = pullErpPos(erpPost, prep.cfg, prep.known);
+  if (got.error) {
+    console.error(`[mm] ERP PO sync: ${got.error}`);
+    inTx((tx2) => makeDb(tx2).prepare("INSERT INTO import_log(kind, source, summary, created_by) VALUES (?,?,?,?)").run("ERP_PO", src.source, JSON.stringify({ ok: false, error: got.error }), "ERP"));
+    return { ok: false, error: got.error };
+  }
+  const res = inTx((tx2) => {
+    const r = applyErpPos(makeDb(tx2), got.data, src);
+    if (r.changed) bumpEvents(tx2, "po/erp");
+    return r;
+  });
+  if (res.err) console.error(`[mm] ERP PO apply: ${res.err.message || res.err}`);
+  return res.result;
+}
 function cronErpPush() {
   var _a;
   const cfg = inTx((tx2) => erpCfg(makeDb(tx2))).result;
@@ -5829,7 +6060,7 @@ function cronErpPush() {
   const post = erpPost(cfg);
   let ok = 0, bad = 0;
   for (const rep of list) {
-    const r = post(`/api/method/ilsungtech_erp.api.mm_sync.report_kitting`, reportBody(rep));
+    const r = post(`/api/method/${reportMethod(rep)}`, reportBody(rep));
     const msg = r.status >= 200 && r.status < 300 ? "" : erpMessage(r.json, r.status);
     const m = inTx((tx2) => markReport(makeDb(tx2), rep.id, { status: r.status, json: r.json, message: msg }));
     if (m.result) ok++;
@@ -5868,7 +6099,8 @@ function cronErpLines() {
   });
   if (bm.err) console.error(`[mm] ERP BOM sync: ${bm.err.message || bm.err}`);
   const rq = cronErpRequests();
-  return { lines: result, stock: st.result, bom: bm.result, requests: rq };
+  const ps = cronErpPos();
+  return { lines: result, stock: st.result, bom: bm.result, requests: rq, pos: ps };
 }
 function handle(app, req) {
   const db = makeDb(app);

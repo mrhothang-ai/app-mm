@@ -195,15 +195,48 @@ Chi tiết quy tắc nằm ở `CLAUDE.md` mục 4, phần "Phiếu yêu cầu v
 3. Quản trị bật ô "Phiếu yêu cầu vật tư từ ERP".
 4. Thử với 1 phiếu Unplan vật liệu rời trước, rồi mới đến phiếu Kế hoạch.
 
+## 4b. MM gom Kit theo PO (25/11/2026, chờ anh Hồ duyệt)
+
+**Đổi hướng (bên ERP chốt 25/11):** KHSX trên ERP chỉ quyết định **PO nào được sản xuất**: Chuyển KHSX PO SS, Tạo Unplan → Code UPL / RMA, PO tự lập ADD. Việc **gom PO thành Kit làm trên MM** như PO SAP. ERP bỏ bước "Lập KHSX" (trang KHSX ẩn nút gom). Khi MM báo soạn, ERP tự tạo phiếu cho Kit. Phiếu Kế hoạch ERP đã gom từ trước vẫn đi theo mục 4.
+
+**API ERP mới** (`ilsungtech_erp.api.mm_sync`, POST, role "MM Sync"):
+
+| API | MM gửi | ERP trả / làm |
+|---|---|---|
+| `list_pos` | `known` = số PO MM đang giữ từ ERP | `pos[]` theo đúng shape `/api/mmx/po` (`po, modelCode, basicModel, planQty, planDate, planStart, planEnd, poType SAP/UNPLAN/RMA/ADD, fixedLine, note, productionQty, remainQty, planStatus`) + `erp_request, erp_stage, mm_kit, links, unplan_request, bom_no`; `gone[] {po, state: cancelled/deleted/not_transferred/out_of_range}` |
+| `report_kit` | `kit, report_id, pos[], rows[{item_code, qty}], line, staff, note` | Lần đầu: tạo phiếu "Unplan thành phẩm (KHSX)" cho Kit (mã UPTP… / URMA… / UPKH…), submit + Work Order. Mỗi lần: Stock Entry vị trí → kho tạm. Trả `{ok, request, stage, stock_entries}`. Gửi lại cùng `report_id` → `duplicate`. |
+| `report_receipt` | `kit, report_id, line, rows?` (trống = nhận đủ) | Gán Line cho phiếu, nhận các lượt giao đang chờ (kho tạm → kho Line) → phiếu Hoàn tất. |
+| `release_kit` | `kit, reason` | Phiếu chưa cấp gì → ERP hủy. MM chưa gọi (Kit chỉ có phiếu ERP sau khi đã soạn). |
+
+ERP từ chối (4xx): PO SS chưa Chuyển KHSX trên ERP, Kit chứa cả mã ADD lẫn PO SS đã thay nó, mã không có trên phiếu, SL vượt phần còn thiếu, thiếu tồn ERP.
+
+**Phía MM đã làm (nhánh `feature/erp-request-sync`, chưa commit):**
+- `kitting-app/lib/erp-po.mjs`: `pullErpPos` / `applyErpPos` / `knownErpPos`. Cron 15 phút (`cronErpPos` trong pb-entry, sau `cronErpRequests`, bật cùng `req_sync`). PO đánh dấu `po.erp_pos = 1`:
+  - PO SS: ghép PO SAP đã có, chưa có thì tạo PO SAP `created_by = 'ERP'`.
+  - UPL / RMA / ADD: PO nội bộ đúng số ERP, Line ấn định = Line của Code. ERP đổi SL / Model Code / Line → cập nhật khi Kit chưa kitting; sản lượng luôn theo ERP.
+  - ERP hủy / gỡ: PO nội bộ ERP → Cancel (Kit đã kitting thì chỉ cảnh báo); PO SAP → bỏ cờ `erp_pos`.
+  - PO đã nằm trong phiếu ERP KHSX tự gom (mục 4) → bỏ qua.
+- `erp-request.mjs`: Kit có PO `erp_pos` và đã soạn → `erp_req` kind `kit` (tên `KIT:<mã Kit>`, **không khóa Kit**). `queueReports` → `report_kit` (phần soạn thêm, kèm PO + Line); Line nhận (`kit_receipt` received / đợt giao bù đã ký) → `report_receipt`, chỉ khi mọi báo soạn của Kit đã được ERP nhận. `erp_report.method` / `payload` cho từng loại; `markReport` nhớ số phiếu ERP + trạng thái vào `erp_req.source` / `stage` (màn Phiếu ERP).
+- Migration `1795000000_mm_erp_po.js`: `po.erp_pos`, `erp_report.method`, `erp_report.payload`.
+- Kit PO SAP thuần (không có PO từ `list_pos`) không báo ERP, như cũ.
+
+**Đã kiểm:** script Node + `node:sqlite` 18/18 (nhập PO, idempotent, đổi SL, Kit gộp UPL + SS báo `report_kit` + phần tăng, nhận chờ báo soạn xong, không nhận 2 lần, 4xx, ERP gỡ PO, Kit SAP thuần). ERP: thử thật trên tu.stag (rollback) cả 4 API.
+**Chưa kiểm:** `npm run all` / `npm test` / chạy trong PocketBase (máy dev chưa có node_modules); giao diện chưa đổi (PO ERP hiện như PO nội bộ / PO SAP ở Kế hoạch; Kit hiện ở tab Kho → Phiếu ERP dạng `KIT:…`).
+
+**Thứ tự đưa lên:** ERP migrate (field `custom_mm_kit`) → MM `npm run all` → `npm test` → deploy → bật `req_sync`.
+
 ## 5. Câu hỏi còn mở cho anh Hồ
 
 1. Phiếu Kế hoạch có PO SS: chấp nhận Kit do phiếu ERP quyết (mục 4.5), tức Planner thôi tự lập Kit cho các PO đó?
 2. Bước tiếp nhận hàng NG vẫn làm trên ERP, MM chỉ nhận phiếu từ bước Chờ kitting. Như vậy được chưa?
 3. Line nhận hàng trên MM (quét QR + Leader ký) có cần báo về ERP không?
 4. Mã ADD đã ghép PO SS (`links`): MM tự nối PO nội bộ ADD với PO SAP tương ứng, hay chỉ hiển thị?
+5. (25/11) PO từ ERP hiện ở cột Chưa lập KH như PO thường: có cần pill / bộ lọc riêng "từ ERP" không?
+6. (25/11) PO SS KHSX đã Chuyển trên ERP mà Planner gộp chung Kit với PO SAP khác chưa chuyển → ERP từ chối cả lần báo. Có cần MM chặn ngay lúc gộp không?
 
 ## 6. Liên hệ phía ERP
 
 - Code ERP: `ilsungtech_erp/api/mm_sync.py`, patch `add_mm_sync_fields`.
 - Field: `Material Request.custom_kitting_by` = "MM" (MM đang kitting) / "ERP" (đã trả về ERP), `Stock Entry.custom_mm_report_id`. Role: "MM Sync".
+- 25/11: `Material Request.custom_mm_kit` = mã Kit MM của phiếu ERP tự tạo khi MM báo soạn (patch `add_mm_kit_field`).
 - Cần đổi dữ liệu trả về hoặc thêm trường thì báo bên ERP. Không tự đoán cấu trúc.

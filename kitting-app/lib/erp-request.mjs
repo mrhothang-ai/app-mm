@@ -13,6 +13,9 @@
 //    (`erp_sent`) → phần tăng thêm thành 1 dòng hàng chờ `erp_report` (report_id duy nhất). Cron 2 phút gửi hàng chờ lên ERP
 //    `report_kitting` NGOÀI transaction (ERP tạo Stock Entry có thể vài giây). ERP từ chối → trạng thái lỗi, Kho bấm Gửi lại / Bỏ qua.
 //    SL giảm sau khi đã báo (thu hồi / trả kho trên MM) không tự đảo trên ERP → cảnh báo để Kho xử lý trên ERP.
+// 3. (2026-11-25) Kit MM tự gom từ PO lấy về bằng `list_pos` (erp-po.mjs, `po.erp_pos = 1`): Kit đã soạn được đăng ký
+//    `erp_req` kind 'kit' (tên `KIT:<mã Kit>`, KHÔNG khóa Kit như phiếu ERP) → phần soạn thêm gửi `report_kit` (ERP tự tạo
+//    phiếu cho Kit lần đầu); mỗi lần Line nhận (`kit_receipt` / đợt giao bù) → `report_receipt` (ERP ghi kho tạm → kho Line).
 import { tx, fail, audit, normalizePo } from './db.mjs';
 import { erpCfg, cfgSet, ensureErpSchema } from './erp-line.mjs';
 import { todayKey } from './planning.mjs';
@@ -38,8 +41,9 @@ export function ensureErpReqSchema(db) {
     status TEXT NOT NULL DEFAULT 'pending', tries INTEGER NOT NULL DEFAULT 0, error TEXT, result TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')), sent_at TEXT);
   CREATE INDEX IF NOT EXISTS erp_report_status ON erp_report(status, id);`);
-  for (const [t, c] of [['kit_order', 'erp_req'], ['po', 'erp_req'], ['material_request', 'erp_req'], ['material_request', 'erp_key']]) {
-    try { if (!db.prepare(`PRAGMA table_info(${t})`).all().some(x => x.name === c)) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} TEXT`); } catch { /* bảng chưa có (bản mới) */ }
+  for (const [t, c, type] of [['kit_order', 'erp_req'], ['po', 'erp_req'], ['material_request', 'erp_req'], ['material_request', 'erp_key'],
+    ['po', 'erp_pos', 'INTEGER'], ['erp_report', 'method'], ['erp_report', 'payload']]) {
+    try { if (!db.prepare(`PRAGMA table_info(${t})`).all().some(x => x.name === c)) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c} ${type || 'TEXT'}`); } catch { /* bảng chưa có (bản mới) */ }
   }
 }
 
@@ -255,14 +259,29 @@ export function applyErpRequests(db, data, { username = 'ERP', source = 'ERP' } 
 export const knownRequests = db => { ensureErpReqSchema(db); return db.prepare(`SELECT name FROM erp_req WHERE state IN ('open','hold')`).all().map(r => r.name); };
 
 /* ---------- 2. báo kết quả soạn ---------- */
+const KIT_PREFIX = 'KIT:';
+// Kit MM gom có PO lấy từ ERP (`list_pos`) và đã soạn → đăng ký theo dõi báo ERP. Kit đã soạn thì Planner không gộp / tách
+// được nữa (assertKitFree) nên mã Kit cố định.
+function registerErpKits(db) {
+  const kits = db.prepare(`SELECT DISTINCT k.* FROM kit_order k JOIN kit_order_po x ON x.kit_id = k.id JOIN po p ON p.po_key = x.po_key
+    WHERE COALESCE(p.erp_pos, 0) = 1 AND k.erp_req IS NULL AND EXISTS (SELECT 1 FROM kit_item i WHERE i.kit_id = k.id AND i.kitted > 0)`).all();
+  for (const k of kits) {
+    db.prepare(`INSERT INTO erp_req(name, kind, source, line, data, state, kit_id) VALUES (?, 'kit', '', ?, '{}', 'open', ?)
+      ON CONFLICT(name) DO UPDATE SET kit_id = excluded.kit_id`).run(KIT_PREFIX + k.code, k.plan_line || '', k.id);
+  }
+}
+const kitLineOf = (db, kit) => kit.line || kit.plan_line || kitPosOf(db, kit.id).map(p => p.fixed_line).find(Boolean) || '';
+// Số lần Line đã nhận của Kit: nhận lần đầu (kit_receipt) + các đợt giao bù đã ký.
+const receiptsOf = (db, kitId) => (db.prepare("SELECT COUNT(*) n FROM kit_receipt WHERE kit_id = ? AND status = 'received'").get(kitId)?.n || 0)
+  + (db.prepare("SELECT COUNT(*) n FROM kit_lot WHERE kit_id = ? AND status = 'received'").get(kitId)?.n || 0);
 function pickedOf(db, req) {
-  const rows = req.kind === 'plan'
+  const rows = req.kind === 'plan' || req.kind === 'kit'
     ? (req.kit_id ? db.prepare('SELECT material, SUM(kitted) q FROM kit_item WHERE kit_id = ? GROUP BY material').all(req.kit_id) : [])
     : db.prepare("SELECT material, SUM(issued_qty) q FROM material_request WHERE erp_req = ? AND status = 'issued' GROUP BY material").all(req.name);
   return new Map(rows.map(r => [r.material, r3(r.q || 0)]));
 }
 function staffOf(db, req) {
-  if (req.kind === 'plan' && req.kit_id) {
+  if ((req.kind === 'plan' || req.kind === 'kit') && req.kit_id) {
     const k = db.prepare('SELECT code FROM kit_order WHERE id = ?').get(req.kit_id);
     return k ? db.prepare("SELECT username FROM kit_txn WHERE kit_code = ? AND username <> '' ORDER BY id DESC LIMIT 1").get(k.code)?.username || '' : '';
   }
@@ -274,7 +293,9 @@ export function queueReports(db) {
   ensureErpReqSchema(db);
   return tx(db, () => {
     let queued = 0;
+    try { registerErpKits(db); } catch { /* bảng nhận hàng chưa có (bản cũ) */ }
     for (const req of db.prepare("SELECT * FROM erp_req WHERE state IN ('open','hold')").all()) {
+      if (req.kind === 'kit') { queued += queueKit(db, req); continue; }
       const picked = pickedOf(db, req), sent = new Map(db.prepare('SELECT material, qty FROM erp_sent WHERE erp_req = ?').all(req.name).map(r => [r.material, r.qty]));
       const rows = [], minus = [];
       for (const m of new Set([...picked.keys(), ...sent.keys()])) {
@@ -293,14 +314,58 @@ export function queueReports(db) {
     return { queued };
   });
 }
+// Kit MM (kind 'kit'): phần soạn thêm → `report_kit` (gửi kèm mã Kit + PO + Line); Line nhận thêm lần nào → `report_receipt`
+// (chỉ khi mọi báo soạn của Kit đã được ERP nhận, để ERP có đủ lượt giao chờ nhận).
+function queueKit(db, req) {
+  const kit = req.kit_id ? db.prepare('SELECT * FROM kit_order WHERE id = ?').get(req.kit_id) : null;
+  if (!kit) return 0;
+  let queued = 0;
+  const picked = pickedOf(db, req), sent = new Map(db.prepare('SELECT material, qty FROM erp_sent WHERE erp_req = ?').all(req.name).map(r => [r.material, r.qty]));
+  const rows = [], minus = [];
+  for (const m of new Set([...picked.keys(), ...sent.keys()])) {
+    const d = r3((picked.get(m) || 0) - (sent.get(m) || 0));
+    if (d > EPS) rows.push({ item_code: m, qty: d });
+    else if (d < -EPS) minus.push(`${m} −${r3(-d)}`);
+  }
+  const warnMinus = minus.length ? `MM đã giảm sau khi báo ERP (thu hồi / trả kho): ${minus.join(', ')} — Kho xử lý trên ERP.` : null;
+  if ((req.warn || null) !== warnMinus && (!req.warn || req.warn.startsWith('MM đã giảm'))) db.prepare('UPDATE erp_req SET warn = ? WHERE name = ?').run(warnMinus, req.name);
+  const line = kitLineOf(db, kit), staff = staffOf(db, req);
+  if (rows.length) {
+    const rid = newReportId(kit.code), pos = kitPosOf(db, kit.id).map(p => p.po_no);
+    db.prepare('INSERT INTO erp_report(report_id, erp_req, rows, staff, method, payload) VALUES (?,?,?,?,?,?)').run(rid, req.name, JSON.stringify(rows), staff, 'report_kit',
+      JSON.stringify({ kit: kit.code, report_id: rid, pos, rows, line, staff, note: 'App MM' }));
+    const up = db.prepare('INSERT INTO erp_sent(erp_req, material, qty) VALUES (?,?,?) ON CONFLICT(erp_req, material) DO UPDATE SET qty = qty + excluded.qty');
+    for (const r of rows) up.run(req.name, r.item_code, r.qty);
+    queued++;
+  }
+  const open = db.prepare("SELECT COUNT(*) n FROM erp_report WHERE erp_req = ? AND status IN ('pending','error') AND COALESCE(method, '') <> 'report_receipt'").get(req.name).n;
+  let data = {}; try { data = JSON.parse(req.data || '{}'); } catch { data = {}; }
+  const got = receiptsOf(db, kit.id), done = Number(data.receipts || 0);
+  if (got > done && !open && !rows.length && line) {
+    const rid = newReportId(`${kit.code}-NHAN`), signer = db.prepare('SELECT signer FROM kit_receipt WHERE kit_id = ?').get(kit.id)?.signer || staff;
+    db.prepare('INSERT INTO erp_report(report_id, erp_req, rows, staff, method, payload) VALUES (?,?,?,?,?,?)').run(rid, req.name, '[]', signer || '', 'report_receipt',
+      JSON.stringify({ kit: kit.code, report_id: rid, line, staff: signer || '' }));
+    db.prepare('UPDATE erp_req SET data = ? WHERE name = ?').run(JSON.stringify({ ...data, receipts: got }), req.name);
+    queued++;
+  }
+  return queued;
+}
 export const pendingReports = (db, limit = 20) => { ensureErpReqSchema(db); return db.prepare("SELECT * FROM erp_report WHERE status = 'pending' ORDER BY id LIMIT ?").all(limit); };
+// API ERP của 1 dòng hàng chờ (dòng cũ không có `method` = báo soạn phiếu ERP).
+export const reportMethod = rep => `${ERP_REQ_METHOD}.${rep.method || 'report_kitting'}`;
 // Payload gửi ERP cho 1 dòng hàng chờ.
-export const reportBody = rep => ({ request: rep.erp_req, report_id: rep.report_id, rows: JSON.parse(rep.rows || '[]'), staff: rep.staff || '', note: 'App MM' });
+export const reportBody = rep => rep.payload ? JSON.parse(rep.payload)
+  : ({ request: rep.erp_req, report_id: rep.report_id, rows: JSON.parse(rep.rows || '[]'), staff: rep.staff || '', note: 'App MM' });
 // Kết quả gửi: ok → xong; lỗi mạng (status 0 / 5xx) → giữ chờ, thử lại lượt sau; ERP từ chối (4xx) → lỗi, chờ Kho xử lý.
 export function markReport(db, id, { status, json, message }) {
   return tx(db, () => {
     const ok = status >= 200 && status < 300 && json?.message?.ok;
-    if (ok) db.prepare("UPDATE erp_report SET status = 'ok', tries = tries + 1, error = NULL, result = ?, sent_at = datetime('now') WHERE id = ?").run(JSON.stringify(json.message.stock_entries || []), id);
+    if (ok) {
+      db.prepare("UPDATE erp_report SET status = 'ok', tries = tries + 1, error = NULL, result = ?, sent_at = datetime('now') WHERE id = ?").run(JSON.stringify(json.message.stock_entries || []), id);
+      // Kit MM: nhớ phiếu ERP tạo cho Kit + trạng thái (màn Phiếu ERP hiện).
+      if (json.message.request) db.prepare("UPDATE erp_req SET source = ?, stage = COALESCE(?, stage), synced_at = datetime('now') WHERE kind = 'kit' AND name = (SELECT erp_req FROM erp_report WHERE id = ?)")
+        .run(json.message.request, json.message.stage || null, id);
+    }
     else if (!status || status >= 500) db.prepare("UPDATE erp_report SET tries = tries + 1, error = ? WHERE id = ?").run(message || `ERP không phản hồi (${status || 'mạng'})`, id);
     else db.prepare("UPDATE erp_report SET status = 'error', tries = tries + 1, error = ?, sent_at = datetime('now') WHERE id = ?").run(message || `ERP từ chối (${status})`, id);
     return ok;
